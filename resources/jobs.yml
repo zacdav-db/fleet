@@ -1,0 +1,203 @@
+resources:
+  jobs:
+    fleet_generate:
+      name: fleet-generate
+      description: >-
+        Builds the fleet dataset from OpenStreetMap: Australia extract -> OSRM car/truck graphs -> catalog
+        (real depot sites, customers, fuel stations) -> year backfill in parallel depot shards -> Delta and
+        Lakebase serving tables, then publishes the snapshot for the continuous fleet-live simulator.
+      max_concurrent_runs: 1
+      parameters:
+        - {name: catalog, default: "${var.catalog}"}
+        - {name: schema, default: "${var.schema}"}
+        - {name: run, default: "${var.run_name}"}
+        - {name: vehicles, default: "${var.vehicles}"}
+        - {name: days, default: "${var.days}"}
+        - {name: seed, default: "${var.seed}"}
+        - {name: shards, default: "${var.shards}"}
+      environments:
+        - environment_key: osm
+          spec:
+            environment_version: "4"
+            dependencies: ["osmium==4.3.2", "shapely>=2.0,<3", "numpy"]
+        - environment_key: sim
+          spec:
+            environment_version: "4"
+            dependencies: ["databricks-sdk>=0.60", "psycopg[binary]>=3.2,<4", "pyarrow>=16"]
+      tasks:
+        - task_key: stop_live
+          environment_key: sim
+          spark_python_task:
+            python_file: ../pipeline/control.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, stop-live, --live-job-id, "${resources.jobs.fleet_live.id}"]
+
+        - task_key: download_osm
+          environment_key: osm
+          timeout_seconds: 7200
+          max_retries: 2
+          spark_python_task:
+            python_file: ../pipeline/osm_prep.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, download, --osm-url, "${var.osm_url}"]
+
+        - task_key: roads
+          depends_on: [{task_key: download_osm}]
+          environment_key: osm
+          timeout_seconds: 7200
+          spark_python_task:
+            python_file: ../pipeline/osm_prep.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, roads, --osm-url, "${var.osm_url}"]
+
+        - task_key: speed_limits
+          depends_on: [{task_key: download_osm}]
+          environment_key: osm
+          timeout_seconds: 7200
+          spark_python_task:
+            python_file: ../pipeline/osm_prep.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, speed-limits, --osm-url, "${var.osm_url}"]
+
+        - task_key: fuel_stations
+          depends_on: [{task_key: download_osm}]
+          environment_key: osm
+          timeout_seconds: 7200
+          spark_python_task:
+            python_file: ../pipeline/osm_prep.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, fuel, --osm-url, "${var.osm_url}"]
+
+        - task_key: depot_sites
+          depends_on: [{task_key: download_osm}]
+          environment_key: osm
+          timeout_seconds: 7200
+          spark_python_task:
+            python_file: ../pipeline/osm_prep.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, depots, --osm-url, "${var.osm_url}"]
+
+        - task_key: graph_car
+          depends_on: [{task_key: roads}]
+          environment_key: sim
+          timeout_seconds: 14400
+          spark_python_task:
+            python_file: ../pipeline/build_graph.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --profile, car]
+
+        - task_key: graph_truck
+          depends_on: [{task_key: roads}]
+          environment_key: sim
+          timeout_seconds: 14400
+          spark_python_task:
+            python_file: ../pipeline/build_graph.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --profile, truck]
+
+        - task_key: fleetsim_binary
+          environment_key: sim
+          timeout_seconds: 7200
+          spark_python_task:
+            python_file: ../pipeline/ensure_fleetsim.py
+            parameters: [--source, "${workspace.file_path}/sim",
+                         --cache, "/Volumes/{{job.parameters.catalog}}/{{job.parameters.schema}}/assets/bin"]
+
+        - task_key: catalog
+          depends_on:
+            - {task_key: graph_car}
+            - {task_key: graph_truck}
+            - {task_key: speed_limits}
+            - {task_key: fuel_stations}
+            - {task_key: depot_sites}
+            - {task_key: fleetsim_binary}
+          environment_key: sim
+          timeout_seconds: 7200
+          spark_python_task:
+            python_file: ../pipeline/simulate.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, catalog, --vehicles, "{{job.parameters.vehicles}}",
+                         --days, "{{job.parameters.days}}", --seed, "{{job.parameters.seed}}",
+                         --shards, "{{job.parameters.shards}}"]
+
+        - task_key: backfill
+          depends_on: [{task_key: catalog}]
+          for_each_task:
+            inputs: "{{tasks.catalog.values.shards}}"
+            concurrency: 30
+            task:
+              task_key: backfill_shard
+              environment_key: sim
+              timeout_seconds: 21600
+              max_retries: 1
+              spark_python_task:
+                python_file: ../pipeline/simulate.py
+                parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, backfill, --shard, "{{input}}"]
+
+        - task_key: merge_snapshots
+          depends_on: [{task_key: backfill}]
+          environment_key: sim
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../pipeline/simulate.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, merge]
+
+        - task_key: grants
+          depends_on: [{task_key: stop_live}]
+          environment_key: sim
+          spark_python_task:
+            python_file: ../pipeline/control.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, grants, --app-sp, "${resources.apps.fleet_app.service_principal_client_id}",
+                         --ingest-sp, "${var.ingest_sp_application_id}"]
+
+        - task_key: load_delta
+          depends_on: [{task_key: backfill}, {task_key: stop_live}]
+          environment_key: sim
+          timeout_seconds: 14400
+          spark_python_task:
+            python_file: ../pipeline/load_delta.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}"]
+
+        - task_key: load_lakebase
+          depends_on: [{task_key: load_delta}, {task_key: grants}]
+          environment_key: sim
+          timeout_seconds: 7200
+          spark_python_task:
+            python_file: ../pipeline/control.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, lakebase, --instance, "${resources.database_instances.fleet_lakebase.name}",
+                         --app-sp, "${resources.apps.fleet_app.service_principal_client_id}"]
+
+        - task_key: publish
+          depends_on: [{task_key: merge_snapshots}, {task_key: load_lakebase}]
+          environment_key: sim
+          spark_python_task:
+            python_file: ../pipeline/control.py
+            parameters: [--repo, "${workspace.file_path}", --catalog, "{{job.parameters.catalog}}", --schema, "{{job.parameters.schema}}", --run, "{{job.parameters.run}}", --step, publish,
+                         --live-job-id, "${resources.jobs.fleet_live.id}"]
+
+    fleet_live:
+      name: fleet-live-simulator
+      description: >-
+        Continuous real-time fleet clock: resumes the published backfill snapshot, routes with local OSRM, and
+        streams positions/events to Lakebase and telemetry/events to Delta via Zerobus. Waits for fleet-generate.
+      continuous:
+        pause_status: ${var.live_pause_status}
+      environments:
+        - environment_key: live
+          spec:
+            environment_version: "4"
+            dependencies:
+              - databricks-sdk==0.172.0
+              - databricks-zerobus-ingest-sdk==1.12.0
+              - psutil==7.2.2
+              - psycopg[binary]==3.3.9
+              - pyarrow==25.0.1
+      tasks:
+        - task_key: simulate
+          environment_key: live
+          spark_python_task:
+            python_file: ../pipeline/live.py
+            parameters:
+              - --repo
+              - ${workspace.file_path}
+              - --catalog
+              - ${var.catalog}
+              - --schema
+              - ${var.schema}
+              - --zerobus-endpoint
+              - ${var.zerobus_endpoint}
+              - --secret-scope
+              - ${var.ingest_secret_scope}
+              - --instance
+              - ${resources.database_instances.fleet_lakebase.name}

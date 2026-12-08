@@ -1,0 +1,11 @@
+# Copy to targets.local.yml (gitignored) and fill in your workspace.
+targets:
+  dev:
+    default: true
+    workspace:
+      host: https://<your-workspace>.cloud.databricks.com
+      profile: <databricks-cli-profile>
+    variables:
+      catalog: <catalog-you-can-create-schemas-in>
+      zerobus_endpoint: https://<workspace-id>.zerobus.<region>.cloud.databricks.com
+      ingest_sp_application_id: <printed by scripts/bootstrap_ingest_sp.sh>

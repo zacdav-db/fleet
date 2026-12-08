@@ -1,0 +1,59 @@
+# Fleet demo bundle. Workspace-specific settings live in targets.local.yml (copy targets.example.yml).
+bundle:
+  name: fleet
+
+include:
+  - resources/*.yml
+  - "*.local.yml"
+
+sync:
+  include:
+    - app/web/dist/**
+  exclude:
+    - sim/target/**
+    - app/web/node_modules/**
+
+experimental:
+  scripts:
+    prebuild: scripts/build_web.sh
+
+variables:
+  catalog:
+    description: Unity Catalog catalog that holds the fleet schema (set in targets.local.yml)
+  schema:
+    description: Schema for fleet tables and volumes
+    default: fleet
+  warehouse_id:
+    description: SQL warehouse the app uses for Delta history queries
+    lookup:
+      warehouse: Serverless Starter Warehouse
+  lakebase_instance:
+    description: Lakebase (database instance) name for live positions and hot history
+    default: fleet-lakebase
+  lakebase_capacity:
+    default: CU_1
+  app_name:
+    default: fleet-live
+  run_name:
+    description: Name of the generated dataset (raw/<run>, assets/runs/<run>)
+    default: year
+  vehicles:
+    default: "3000"
+  days:
+    default: "365"
+  seed:
+    default: "42"
+  shards:
+    description: Backfill shards (one serverless task per depot when equal to the depot count)
+    default: "30"
+  osm_url:
+    default: https://download.geofabrik.de/australia-oceania/australia-latest.osm.pbf
+  zerobus_endpoint:
+    description: Workspace Zerobus endpoint, https://<workspace-id>.zerobus.<region>.cloud.databricks.com
+  ingest_sp_application_id:
+    description: Application ID of the Zerobus ingest service principal (printed by scripts/bootstrap_ingest_sp.sh)
+  ingest_secret_scope:
+    default: fleet-live-ingest
+  live_pause_status:
+    description: Continuous live simulator job state (it waits for a generated dataset before streaming)
+    default: UNPAUSED

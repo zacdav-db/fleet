@@ -1,0 +1,23 @@
+# Simulator / OSM data (large, regenerated locally)
+/data/
+sim/target/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# App build artefacts
+node_modules/
+dist/
+
+# Local env / editor
+.env
+.env.*
+.databricks/
+.DS_Store
+.idea/
+.vscode/
+
+# Workspace-specific bundle targets
+*.local.yml
